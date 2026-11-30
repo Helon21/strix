@@ -52,10 +52,12 @@ dependencies = [
   # the Intel macOS (macos-x86_64) release build's `uv sync --frozen`.
   "cryptography>=48.0.1,<49",
   "pyyaml>=6.0",
+  "mcp>=1.20,<2",
 ]
 
 [project.scripts]
 strix = "strix.interface.main:main"
+strix-mcp = "strix.mcp_server:main"
 
 [dependency-groups]
 dev = [
