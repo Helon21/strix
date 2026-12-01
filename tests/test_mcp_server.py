@@ -132,3 +132,103 @@ async def test_start_scan_rejects_second_scan() -> None:
         assert "already active" in second
         stopped = _text(await client.call_tool("stop_scan", {}))
         assert "stopped" in stopped
+
+
+def test_bridged_tools_accept_agent_argument() -> None:
+    tools = mcp_server.all_tools()
+    for name in ("create_todo", "record_coverage", "create_note", "create_vulnerability_report"):
+        schema = mcp_server.mcp_input_schema(tools[name])
+        assert "agent" in schema["properties"], name
+        assert "agent" not in schema["required"], name
+    assert "agent" not in mcp_server.mcp_input_schema(tools["sandbox_exec"])["properties"]
+    expected = {
+        "get_agent_prompt",
+        "register_agent",
+        "agent_finish",
+        "view_agent_graph",
+        "create_dependency_report",
+        "save_threat_model",
+        "list_coverage",
+        "register_test_object",
+    }
+    assert expected <= set(tools)
+
+
+@pytest.mark.usefixtures("fake_sandbox")
+async def test_start_scan_validates_scan_mode() -> None:
+    server = mcp_server.build_server()
+    async with create_connected_server_and_client_session(server) as client:
+        bad = _text(
+            await client.call_tool(
+                "start_scan", {"targets": ["https://example.com"], "scan_mode": "turbo"}
+            )
+        )
+        assert "scan_mode must be one of" in bad
+        assert mcp_server._SCAN is None
+
+
+async def test_agent_graph_prompt_and_finish_gate(
+    fake_sandbox: _FakeSession, tmp_path: Path
+) -> None:
+    del fake_sandbox
+    target = tmp_path / "app"
+    target.mkdir()
+    server = mcp_server.build_server()
+    async with create_connected_server_and_client_session(server) as client:
+        started = _text(
+            await client.call_tool(
+                "start_scan", {"targets": [str(target)], "run_name": "g1", "scan_mode": "deep"}
+            )
+        )
+        assert "scan_mode=deep" in started
+
+        root_prompt = _text(await client.call_tool("get_agent_prompt", {}))
+        assert "Running inside strix-mcp" in root_prompt
+        assert "Role: root agent" in root_prompt
+        assert "whitebox: True" in root_prompt
+
+        reg = _text(
+            await client.call_tool(
+                "register_agent",
+                {"name": "IDOR Agent", "task": "Test object access", "skills": ["idor"]},
+            )
+        )
+        agent_id = reg.split('"agent_id": "')[1].split('"')[0]
+
+        child_prompt = _text(await client.call_tool("get_agent_prompt", {"agent": agent_id}))
+        assert "specialist subagent of `root`" in child_prompt
+        assert "Test object access" in child_prompt
+
+        todo = _text(
+            await client.call_tool(
+                "create_todo", {"todos": '[{"title": "map endpoints"}]', "agent": agent_id}
+            )
+        )
+        assert "map endpoints" in todo
+        unknown = _text(await client.call_tool("list_todos", {"agent": "agent_nope"}))
+        assert "unknown agent" in unknown
+
+        sections = {
+            "executive_summary": "s",
+            "methodology": "m",
+            "technical_analysis": "t",
+            "recommendations": "r",
+        }
+        refused = _text(await client.call_tool("finish_scan", sections))
+        assert "still running" in refused
+        assert mcp_server._SCAN is not None
+
+        done = _text(
+            await client.call_tool(
+                "agent_finish", {"agent": agent_id, "result_summary": "No IDOR found."}
+            )
+        )
+        assert "completed" in done
+        graph = _text(await client.call_tool("view_agent_graph", {}))
+        assert "No IDOR found." in graph
+
+        finished = _text(await client.call_tool("finish_scan", sections))
+        assert "Scan finished" in finished
+        assert "coverage" in finished
+
+    assert (tmp_path / "strix_runs" / "g1" / "penetration_test_report.md").is_file()
