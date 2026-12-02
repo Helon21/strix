@@ -1,0 +1,153 @@
+# Fork-only: keeps this fork's main identical to usestrix/strix main and opens an
+# issue (which GitHub emails to the repo owner) whenever new upstream commits land.
+# It never touches the custom branch; rebasing it stays a manual decision.
+#
+# Setup (once, in the fork's GitHub settings):
+#   - Settings > General > Features: enable Issues.
+#   - Settings > General > Default branch: this branch (schedules only run there).
+#   - Secret UPSTREAM_SYNC_TOKEN: fine-grained PAT for this repo with
+#     Contents: Read and write + Workflows: Read and write (upstream often
+#     changes .github/workflows, which the default GITHUB_TOKEN cannot push).
+name: Upstream sync
+
+on:
+  schedule:
+    - cron: "17 9 * * *"  # daily, 09:17 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository != 'usestrix/strix'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      UPSTREAM_URL: https://github.com/usestrix/strix.git
+      CUSTOM_BRANCH: feat/mcp-server
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compare with upstream
+        id: compare
+        run: |
+          set -euo pipefail
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --quiet origin main "$CUSTOM_BRANCH"
+          git fetch --quiet upstream main
+
+          old=$(git rev-parse origin/main)
+          new=$(git rev-parse upstream/main)
+          if [ "$old" = "$new" ]; then
+            echo "Fork main is already up to date ($old)."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git merge-base --is-ancestor "$old" "$new"; then
+            fast_forward=true
+          else
+            fast_forward=false
+          fi
+          count=$(git rev-list --count "$old..$new")
+          {
+            echo "changed=true"
+            echo "old=$old"
+            echo "new=$new"
+            echo "count=$count"
+            echo "fast_forward=$fast_forward"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Fast-forward fork main
+        if: steps.compare.outputs.changed == 'true' && steps.compare.outputs.fast_forward == 'true'
+        env:
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+          NEW_SHA: ${{ steps.compare.outputs.new }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::error::Secret UPSTREAM_SYNC_TOKEN is not set; see the setup notes at the top of this workflow."
+            exit 1
+          fi
+          # Plain push (no force): only ever fast-forwards main.
+          git push "https://x-access-token:${SYNC_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "${NEW_SHA}:refs/heads/main"
+
+      - name: Open notification issue
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_SHA: ${{ steps.compare.outputs.old }}
+          NEW_SHA: ${{ steps.compare.outputs.new }}
+          COUNT: ${{ steps.compare.outputs.count }}
+          FAST_FORWARD: ${{ steps.compare.outputs.fast_forward }}
+        run: |
+          set -euo pipefail
+          body=$(mktemp)
+          short_new=$(git rev-parse --short "$NEW_SHA")
+
+          {
+            if [ "$FAST_FORWARD" = "true" ]; then
+              echo "\`main\` do fork foi atualizada com **$COUNT** commit(s) novo(s) do original (\`$(git rev-parse --short "$OLD_SHA")\` → \`$short_new\`)."
+            else
+              echo "> [!WARNING]"
+              echo "> A \`main\` do fork **divergiu** do original e não foi atualizada (o workflow nunca força push)."
+              echo "> Para voltar a espelhar: \`git push --force-with-lease fork upstream/main:main\` (descarta o que for só da \`main\` do fork)."
+            fi
+            echo
+            echo "## Commits novos"
+            echo
+            echo '```'
+            { git log --no-merges --format='%h %s (%an)' "$OLD_SHA..$NEW_SHA" | head -n 100; } || true
+            echo '```'
+            if [ "$COUNT" -gt 100 ]; then
+              echo "_Lista truncada em 100. Comparação completa: https://github.com/usestrix/strix/compare/${OLD_SHA}...${NEW_SHA}_"
+            fi
+            echo
+            echo "## Impacto em \`$CUSTOM_BRANCH\`"
+            echo
+            if merge_out=$(git merge-tree --write-tree --name-only "origin/$CUSTOM_BRANCH" "$NEW_SHA" 2>&1); then
+              echo "Sem conflitos previstos ao trazer essas mudanças para \`$CUSTOM_BRANCH\`."
+            else
+              echo "Conflitos previstos nestes arquivos:"
+              echo
+              echo '```'
+              { echo "$merge_out" | tail -n +2 | sed '/^$/q'; } || true
+              echo '```'
+            fi
+            echo
+            echo "Arquivos da branch tocados pelo original:"
+            echo
+            echo '```'
+            base=$(git merge-base "origin/$CUSTOM_BRANCH" "$NEW_SHA")
+            overlap=$(comm -12 \
+              <(git diff --name-only "$base" "origin/$CUSTOM_BRANCH" | sort) \
+              <(git diff --name-only "$base" "$NEW_SHA" | sort) || true)
+            echo "${overlap:-(nenhum)}"
+            echo '```'
+            echo
+            echo "## Para aplicar na sua branch"
+            echo
+            echo '```bash'
+            echo "git fetch origin && git fetch fork"
+            echo "git checkout $CUSTOM_BRANCH"
+            echo "git rebase origin/main"
+            echo "git push --force-with-lease fork $CUSTOM_BRANCH"
+            echo '```'
+            echo
+            echo "Feche esta issue depois de decidir."
+          } > "$body"
+
+          gh issue create \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Upstream: $COUNT commit(s) novo(s) em main (até $short_new)" \
+            --body-file "$body"
